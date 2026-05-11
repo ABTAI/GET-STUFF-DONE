@@ -7,6 +7,9 @@ import { mkdtemp, writeFile, readFile, rm, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { existsSync } from 'node:fs';
+import { extractFrontmatter, stripFrontmatter } from './frontmatter.js';
+import { reconstructFrontmatter } from './frontmatter-mutation.js';
+import { normalizeMd } from './helpers.js';
 
 // ─── Helpers (internal) ─────────────────────────────────────────────────────
 
@@ -76,6 +79,50 @@ async function setupTestProject(tmpDir: string, stateContent?: string): Promise<
 // ─── Import tests ───────────────────────────────────────────────────────────
 
 describe('state-mutation imports', () => {
+  it('exports STATE.md mutation transaction Interface', async () => {
+    const mod = await import('./state-transaction.js');
+    expect(typeof mod.runStateMutationTransaction).toBe('function');
+  });
+
+  it('transaction Interface preserves existing status when projection is unknown', async () => {
+    const { runStateMutationTransaction } = await import('./state-transaction.js');
+    const tmpDir = await mkdtemp(join(tmpdir(), 'gsd-sdk-state-transaction-'));
+    try {
+      const dir = await setupTestProject(tmpDir, [
+        '---',
+        'status: executing',
+        '---',
+        '',
+        '# Project State',
+        '',
+        'Current Phase: 02',
+        '',
+      ].join('\n'));
+      const statePath = join(dir, '.planning', 'STATE.md');
+
+      await runStateMutationTransaction({
+        statePath,
+        projectDir: dir,
+        transform: (content) => content.replace('Current Phase: 02', 'Current Phase: 03'),
+        acquireStateLock: async (path) => `${path}.lock`,
+        releaseStateLock: async () => undefined,
+        buildStateFrontmatter: async () => ({ status: 'unknown', current_phase: '03' }),
+        normalizeMd,
+        writeFile,
+        extractFrontmatter,
+        stripFrontmatter,
+        reconstructFrontmatter,
+        mutationSurface: 'body',
+      });
+
+      const after = await readFile(statePath, 'utf-8');
+      expect(after).toContain('status: executing');
+      expect(after).toContain('current_phase: 03');
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('exports stateUpdate handler', async () => {
     const mod = await import('./state-mutation.js');
     expect(typeof mod.stateUpdate).toBe('function');
@@ -883,10 +930,9 @@ Resume file: None
     expect(fm.status).toBe('shipped');
   });
 
-  it('record-session preserves progress from frontmatter when disk scan returns zero counts', async () => {
-    // Shipped milestone: phase directories have been archived, so disk scan
-    // returns total_plans=0. Existing frontmatter has authoritative counts
-    // (5/5, 12/12, 100%). Before the fix, disk scan stomped the counts to 0/0.
+  it('record-session recomputes progress from disk when scan returns zero counts', async () => {
+    // SDK mutation defaults match the CJS CLI: disk scan is authoritative unless
+    // a caller explicitly opts into preserveExistingProgress.
     const stateContent = `---
 gsd_state_version: 1.0
 milestone: v12.0
@@ -924,9 +970,9 @@ Resume file: None
     const { extractFrontmatter } = await import('./frontmatter.js');
     const fm = extractFrontmatter(after);
     const progress = fm.progress as Record<string, unknown>;
-    expect(Number(progress.total_plans)).toBe(12);
-    expect(Number(progress.completed_plans)).toBe(12);
-    expect(Number(progress.percent)).toBe(100);
+    expect(Number(progress.total_plans)).toBe(0);
+    expect(Number(progress.completed_plans)).toBe(0);
+    expect(Number(progress.percent ?? 0)).toBe(0);
   });
 
   it('regression guard: state.update Status still updates frontmatter status when body is mutated', async () => {
@@ -1101,5 +1147,107 @@ Last activity: 2026-04-20 -- v1.0 shipped
     const result = await stateMilestoneSwitch([], tmpDir);
     const data = result.data as Record<string, unknown>;
     expect(data.error).toBeDefined();
+  });
+});
+
+describe('stateSync', () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(join(tmpdir(), 'gsd-sdk-state-sync-'));
+    await setupTestProject(tmpDir, [
+      '# Project State',
+      '',
+      'Status: Executing Phase 2',
+      'Current Phase: 02',
+      'Total Plans in Phase: 0',
+      'Current Plan: 1',
+      'Progress: 0%',
+      'Last Activity: 2026-04-01',
+      '',
+    ].join('\n'));
+    await writeFile(
+      join(tmpDir, '.planning', 'ROADMAP.md'),
+      '# Roadmap\n\n## Current Milestone: v3.0 SDK-First Migration\n\n### Phase 02: Core\n\nGoal: Build core.\n\n### Phase 03: Follow-up\n\nGoal: Continue.\n',
+      'utf-8',
+    );
+  });
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('updates nested plan layout counts and projection-backed progress', async () => {
+    const phaseDir = join(tmpDir, '.planning', 'phases', '02-core', 'plans');
+    await mkdir(phaseDir, { recursive: true });
+    await writeFile(join(phaseDir, 'PLAN-01-build.md'), '# Plan\n', 'utf-8');
+    await writeFile(join(phaseDir, 'PLAN-02-test.md'), '# Plan\n', 'utf-8');
+    await writeFile(join(phaseDir, 'SUMMARY-01-build.md'), '# Summary\n', 'utf-8');
+    await writeFile(join(phaseDir, 'SUMMARY-02-test.md'), '# Summary\n', 'utf-8');
+
+    const { stateSync } = await import('./state-mutation.js');
+    const result = await stateSync([], tmpDir);
+    const data = result.data as Record<string, unknown>;
+    expect(data.synced).toBe(true);
+
+    const after = await readFile(join(tmpDir, '.planning', 'STATE.md'), 'utf-8');
+    expect(after).toContain('Total Plans in Phase: 2');
+    expect(after).toContain('Progress: [█████░░░░░] 50%');
+    const fm = extractFrontmatter(after);
+    const progress = fm.progress as Record<string, unknown>;
+    expect(Number(progress.total_plans)).toBe(2);
+    expect(Number(progress.completed_plans)).toBe(2);
+    expect(Number(progress.percent)).toBe(50);
+  });
+
+  it('--verify reports nested layout drift without writing', async () => {
+    const phaseDir = join(tmpDir, '.planning', 'phases', '02-core', 'plans');
+    await mkdir(phaseDir, { recursive: true });
+    await writeFile(join(phaseDir, 'PLAN-01-build.md'), '# Plan\n', 'utf-8');
+    await writeFile(join(phaseDir, 'PLAN-02-test.md'), '# Plan\n', 'utf-8');
+    await writeFile(join(phaseDir, 'SUMMARY-01-build.md'), '# Summary\n', 'utf-8');
+    await writeFile(join(phaseDir, 'SUMMARY-02-test.md'), '# Summary\n', 'utf-8');
+    const statePath = join(tmpDir, '.planning', 'STATE.md');
+    const before = await readFile(statePath, 'utf-8');
+
+    const { stateSync } = await import('./state-mutation.js');
+    const result = await stateSync(['--verify'], tmpDir);
+    const data = result.data as Record<string, unknown>;
+    expect(data.dry_run).toBe(true);
+    expect(data.changes).toEqual(expect.arrayContaining([
+      'Total Plans in Phase: 0 -> 2',
+      'Progress: 0% -> [█████░░░░░] 50%',
+    ]));
+    await expect(readFile(statePath, 'utf-8')).resolves.toBe(before);
+  });
+
+  it('resets Total Plans in Phase to zero when disk has no plans', async () => {
+    await writeFile(
+      join(tmpDir, '.planning', 'STATE.md'),
+      [
+        '# Project State',
+        '',
+        'Status: Planning',
+        'Current Phase: 02',
+        'Total Plans in Phase: 4',
+        'Current Plan: 0',
+        'Progress: 25%',
+        'Last Activity: 2026-04-01',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+    await mkdir(join(tmpDir, '.planning', 'phases', '02-empty'), { recursive: true });
+
+    const { stateSync } = await import('./state-mutation.js');
+    const result = await stateSync([], tmpDir);
+    const data = result.data as Record<string, unknown>;
+    expect(data.synced).toBe(true);
+    expect(data.changes).toEqual(expect.arrayContaining([
+      'Total Plans in Phase: 4 -> 0',
+    ]));
+
+    const after = await readFile(join(tmpDir, '.planning', 'STATE.md'), 'utf-8');
+    expect(after).toContain('Total Plans in Phase: 0');
   });
 });

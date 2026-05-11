@@ -36,6 +36,58 @@ import type { QueryHandler } from './utils.js';
 
 // ─── Internal helpers ──────────────────────────────────────────────────────
 
+const PLAN_OUTLINE_RE = /-OUTLINE\.md$/i;
+const PLAN_PRE_BOUNCE_RE = /\.pre-bounce\.md$/i;
+
+function isRootPlanFile(file: string): boolean {
+  if (PLAN_OUTLINE_RE.test(file)) return false;
+  if (PLAN_PRE_BOUNCE_RE.test(file)) return false;
+  if (file.endsWith('-PLAN.md') || file === 'PLAN.md') return true;
+  return /\.md$/i.test(file) && /PLAN/i.test(file);
+}
+
+function isNestedPlanFile(file: string): boolean {
+  if (PLAN_OUTLINE_RE.test(file)) return false;
+  if (PLAN_PRE_BOUNCE_RE.test(file)) return false;
+  return /^PLAN-\d+.*\.md$/i.test(file) || /-PLAN-\d+.*\.md$/i.test(file);
+}
+
+function isRootSummaryFile(file: string): boolean {
+  return file.endsWith('-SUMMARY.md') || file === 'SUMMARY.md';
+}
+
+function isNestedSummaryFile(file: string): boolean {
+  return /^SUMMARY-\d+.*\.md$/i.test(file) || /-SUMMARY-\d+.*\.md$/i.test(file);
+}
+
+export async function scanPhasePlans(phaseDir: string): Promise<{ planCount: number; summaryCount: number; completed: boolean }> {
+  let rootFiles: string[];
+  try {
+    rootFiles = await readdir(phaseDir);
+  } catch {
+    return { planCount: 0, summaryCount: 0, completed: false };
+  }
+
+  const rootPlanFiles = rootFiles.filter(isRootPlanFile);
+  const rootSummaryFiles = rootFiles.filter(isRootSummaryFile);
+
+  let nestedPlanFiles: string[] = [];
+  let nestedSummaryFiles: string[] = [];
+  try {
+    const nestedFiles = await readdir(join(phaseDir, 'plans'));
+    nestedPlanFiles = nestedFiles.filter(isNestedPlanFile);
+    nestedSummaryFiles = nestedFiles.filter(isNestedSummaryFile);
+  } catch { /* no nested plans directory */ }
+
+  const planCount = rootPlanFiles.length + nestedPlanFiles.length;
+  const summaryCount = rootSummaryFiles.length + nestedSummaryFiles.length;
+  return {
+    planCount,
+    summaryCount,
+    completed: planCount > 0 && summaryCount >= planCount,
+  };
+}
+
 /**
  * Build a filter function that checks if a phase directory belongs to the current milestone.
  *
@@ -88,7 +140,6 @@ export async function buildStateFrontmatter(
   bodyContent: string,
   projectDir: string,
   workstream?: string,
-  options: { preserveExistingProgress?: boolean } = {},
 ): Promise<Record<string, unknown>> {
   const currentPhase = stateExtractField(bodyContent, 'Current Phase');
   const currentPhaseName = stateExtractField(bodyContent, 'Current Phase Name');
@@ -100,19 +151,6 @@ export async function buildStateFrontmatter(
   const lastActivity = stateExtractField(bodyContent, 'Last Activity');
   const stoppedAt = stateExtractField(bodyContent, 'Stopped At') || stateExtractField(bodyContent, 'Stopped at');
   const pausedAt = stateExtractField(bodyContent, 'Paused At');
-
-  // Bug #2613: read existing STATE.md frontmatter as preservation backstop.
-  // The write path through `readModifyWriteStateMd` strips frontmatter before
-  // invoking the modifier, so callers of `buildStateFrontmatter` only see the
-  // body. Without reading frontmatter here, status defaults to 'unknown' when
-  // body has no Status field, and progress is stomped to 0/0 when the current
-  // milestone's phase directories have been archived. Matches the #2495 READ
-  // pattern: STATE.md is authoritative, re-derive only when absent.
-  let existingFm: Record<string, unknown> = {};
-  try {
-    const raw = await readFile(planningPaths(projectDir, workstream).state, 'utf-8');
-    existingFm = extractFrontmatter(raw);
-  } catch { /* STATE.md missing on first write — no preservation needed */ }
 
   let milestone: string | null = null;
   let milestoneName: string | null = null;
@@ -141,12 +179,10 @@ export async function buildStateFrontmatter(
     let diskCompletedPhases = 0;
 
     for (const dir of phaseDirs) {
-      const files = await readdir(join(phasesDir, dir));
-      const plans = files.filter(f => /-PLAN\.md$/i.test(f)).length;
-      const summaries = files.filter(f => /-SUMMARY\.md$/i.test(f)).length;
-      diskTotalPlans += plans;
-      diskTotalSummaries += summaries;
-      if (plans > 0 && summaries >= plans) diskCompletedPhases++;
+      const { planCount, summaryCount, completed } = await scanPhasePlans(join(phasesDir, dir));
+      diskTotalPlans += planCount;
+      diskTotalSummaries += summaryCount;
+      if (completed) diskCompletedPhases++;
     }
 
     totalPhases = isDirInMilestone.phaseCount > 0
@@ -164,14 +200,7 @@ export async function buildStateFrontmatter(
     if (pctMatch) progressPercent = parseInt(pctMatch[1], 10);
   }
 
-  // Normalize status
-  let normalizedStatus = normalizeStateStatus(status, pausedAt);
-
-  // Bug #2613: status preservation — if body has no Status field and existing
-  // frontmatter has a non-unknown status, prefer existing.
-  if (normalizedStatus === 'unknown' && typeof existingFm.status === 'string' && existingFm.status && existingFm.status !== 'unknown') {
-    normalizedStatus = existingFm.status;
-  }
+  const normalizedStatus = normalizeStateStatus(status, pausedAt);
 
   const fm: Record<string, unknown> = { gsd_state_version: '1.0' };
 
@@ -193,20 +222,6 @@ export async function buildStateFrontmatter(
   if (completedPlans !== null) progress.completed_plans = completedPlans;
   if (progressPercent !== null) progress.percent = progressPercent;
   if (Object.keys(progress).length > 0) fm.progress = progress;
-
-  // Bug #2613: progress preservation — when disk scan returns zero counts
-  // (archived/shipped milestone) and existing frontmatter has non-zero counts,
-  // prefer existing. Legitimate mid-milestone updates see non-zero disk counts
-  // and fall through, keeping disk as ground truth.
-  const existingProgress = existingFm.progress as Record<string, unknown> | undefined;
-  if (options.preserveExistingProgress !== false && existingProgress && typeof existingProgress === 'object') {
-    const derivedTotalPlans = Number(progress.total_plans ?? 0);
-    const derivedCompletedPlans = Number(progress.completed_plans ?? 0);
-    const existingTotalPlans = Number(existingProgress.total_plans ?? 0);
-    if (derivedTotalPlans === 0 && derivedCompletedPlans === 0 && existingTotalPlans > 0) {
-      fm.progress = normalizeProgressNumbers(existingProgress);
-    }
-  }
 
   return fm;
 }

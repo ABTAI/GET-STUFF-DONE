@@ -300,6 +300,7 @@
       "security.cjs",
       "state-command-router.cjs",
       "state-document.cjs",
+      "state-transaction.cjs",
       "state.cjs",
       "template.cjs",
       "uat.cjs",

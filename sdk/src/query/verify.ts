@@ -26,7 +26,7 @@ import {
   planningPaths,
 } from './helpers.js';
 import type { QueryHandler } from './utils.js';
-import { resolveGsdToolsPath } from '../sdk-package-compatibility.js';
+import { runLegacyGsdTools } from '../sdk-package-compatibility.js';
 
 // ─── verifyPlanStructure ───────────────────────────────────────────────────
 
@@ -657,36 +657,25 @@ export const verifySchemaDrift: QueryHandler = async (args, projectDir, workstre
  * canonical place (see `cmdVerifyCodebaseDrift`).
  */
 export const verifyCodebaseDrift: QueryHandler = async (_args, projectDir) => {
-  try {
-    const { execFileSync } = await import('node:child_process');
-    const toolsPath = resolveGsdToolsPath(projectDir);
-    const out = execFileSync(process.execPath, [toolsPath, 'verify', 'codebase-drift'], {
-      cwd: projectDir,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-    }).trim();
-    try {
-      return { data: JSON.parse(out) };
-    } catch {
-      return {
-        data: {
-          skipped: true,
-          reason: 'sdk-parse-failed',
-          action_required: false,
-          directive: 'none',
-          elements: [],
-        },
-      };
-    }
-  } catch (err) {
-    return {
-      data: {
-        skipped: true,
-        reason: 'sdk-exception: ' + (err instanceof Error ? err.message : String(err)),
-        action_required: false,
-        directive: 'none',
-        elements: [],
-      },
-    };
+  const result = await runLegacyGsdTools({
+    projectDir,
+    command: 'verify',
+    args: ['codebase-drift'],
+    mode: 'json',
+  });
+
+  if (result.ok && result.mode === 'json') {
+    return { data: result.data };
   }
+
+  const failure = result as Extract<typeof result, { ok: false }>;
+  return {
+    data: {
+      skipped: true,
+      reason: `sdk-${failure.reason}: ${failure.message}`,
+      action_required: false,
+      directive: 'none',
+      elements: [],
+    },
+  };
 };

@@ -33,8 +33,9 @@ import {
   planningPaths,
   normalizeMd,
 } from './helpers.js';
-import { buildStateFrontmatter, getMilestonePhaseFilter } from './state.js';
+import { buildStateFrontmatter, getMilestonePhaseFilter, scanPhasePlans } from './state.js';
 import { stateExtractField, stateReplaceField, stateReplaceFieldWithFallback } from './state-document.js';
+import { runStateMutationTransaction } from './state-transaction.js';
 import type { QueryHandler } from './utils.js';
 
 const PROGRESS_FRONTMATTER_FIELDS = new Set(['Progress', 'Total Plans in Phase', 'Total Phases']);
@@ -186,37 +187,15 @@ export async function releaseStateLock(lockPath: string): Promise<void> {
   try { await unlink(lockPath); } catch { /* already gone */ }
 }
 
-// ─── Frontmatter sync + write helpers ─────────────────────────────────────
-
-/**
- * Sync STATE.md content with rebuilt YAML frontmatter.
- *
- * Strips existing frontmatter, rebuilds from body + disk, and splices back.
- * Preserves existing status when body-derived status is 'unknown'.
- */
-async function syncStateFrontmatter(
-  content: string,
-  projectDir: string,
-  workstream?: string,
-  options: { preserveExistingProgress?: boolean } = {},
-): Promise<string> {
-  const existingFm = extractFrontmatter(content);
-  const body = stripFrontmatter(content);
-  const derivedFm = await buildStateFrontmatter(body, projectDir, workstream, options);
-
-  // Preserve existing status when body-derived is 'unknown'
-  if (derivedFm.status === 'unknown' && existingFm.status && existingFm.status !== 'unknown') {
-    derivedFm.status = existingFm.status;
-  }
-
-  const yamlStr = reconstructFrontmatter(derivedFm);
-  return `---\n${yamlStr}\n---\n\n${body}`;
-}
+// ─── Write helpers ────────────────────────────────────────────────────────
 
 /**
  * Atomic read-modify-write for STATE.md.
  *
  * Holds lock across the entire read -> transform -> write cycle.
+ * The SDK wrapper uses mutationSurface: 'body', so transforms do not see YAML
+ * frontmatter. This differs from the CJS helper's full-file surface; helpers
+ * like stateReplaceField can match frontmatter keys if run against full content.
  *
  * @param projectDir - Project root directory
  * @param modifier - Function to transform STATE.md content
@@ -226,39 +205,28 @@ async function readModifyWriteStateMd(
   projectDir: string,
   modifier: (content: string) => string | Promise<string>,
   workstream?: string,
-  options: { resync?: boolean; preserveExistingProgress?: boolean } = {},
+  options: { resync?: boolean; preserveExistingProgress?: boolean; dryRun?: boolean } = {},
 ): Promise<string> {
   const statePath = planningPaths(projectDir, workstream).state;
   const resync = options.resync !== false;
-  const lockPath = await acquireStateLock(statePath);
-  try {
-    let content: string;
-    try {
-      content = await readFile(statePath, 'utf-8');
-    } catch {
-      content = '';
-    }
-    // Strip frontmatter before passing to modifier so that regex replacements
-    // operate on body fields only (not on YAML frontmatter keys like 'status:').
-    // syncStateFrontmatter rebuilds frontmatter from the modified body + disk.
-    const preFm = extractFrontmatter(content);
-    const body = stripFrontmatter(content);
-    const modified = await modifier(body);
-    let synced = await syncStateFrontmatter(modified, projectDir, workstream, {
-      preserveExistingProgress: options.preserveExistingProgress,
-    });
-    if (!resync && preFm && preFm.progress) {
-      const postFm = extractFrontmatter(synced);
-      postFm.progress = preFm.progress;
-      const yamlStr = reconstructFrontmatter(postFm);
-      synced = `---\n${yamlStr}\n---\n\n${stripFrontmatter(synced)}`;
-    }
-    const normalized = normalizeMd(synced);
-    await writeFile(statePath, normalized, 'utf-8');
-    return normalized;
-  } finally {
-    await releaseStateLock(lockPath);
-  }
+  return runStateMutationTransaction({
+    statePath,
+    projectDir,
+    workstream,
+    transform: modifier,
+    acquireStateLock,
+    releaseStateLock,
+    buildStateFrontmatter,
+    normalizeMd,
+    writeFile,
+    extractFrontmatter,
+    stripFrontmatter,
+    reconstructFrontmatter,
+    resync,
+    preserveExistingProgress: options.preserveExistingProgress === true,
+    mutationSurface: 'body',
+    dryRun: options.dryRun === true,
+  });
 }
 
 /**
@@ -272,20 +240,21 @@ export async function readModifyWriteStateMdFull(
   workstream?: string,
 ): Promise<void> {
   const statePath = planningPaths(projectDir, workstream).state;
-  const lockPath = await acquireStateLock(statePath);
-  try {
-    let content = '';
-    try {
-      content = await readFile(statePath, 'utf-8');
-    } catch {
-      /* missing */
-    }
-    const modified = await modifier(content);
-    const synced = await syncStateFrontmatter(modified, projectDir, workstream);
-    await writeFile(statePath, normalizeMd(synced), 'utf-8');
-  } finally {
-    await releaseStateLock(lockPath);
-  }
+  await runStateMutationTransaction({
+    statePath,
+    projectDir,
+    workstream,
+    transform: modifier,
+    acquireStateLock,
+    releaseStateLock,
+    buildStateFrontmatter,
+    normalizeMd,
+    writeFile,
+    extractFrontmatter,
+    stripFrontmatter,
+    reconstructFrontmatter,
+    mutationSurface: 'full',
+  });
 }
 
 // ─── Exported handlers ────────────────────────────────────────────────────
@@ -1153,41 +1122,43 @@ export const stateMilestoneSwitch: QueryHandler = async (args, projectDir, works
 
   const today = new Date().toISOString().split('T')[0]!;
   const statePath = planningPaths(projectDir, workstream).state;
-  const lockPath = await acquireStateLock(statePath);
+  let existingStateVersion: unknown = '1.0';
+  // runStateMutationTransaction awaits transform before buildStateFrontmatter, so existingStateVersion is intentionally populated in transform for buildStateFrontmatter.
 
-  try {
-    let content = '';
-    try {
-      content = await readFile(statePath, 'utf-8');
-    } catch { /* STATE.md may not exist yet */ }
+  await runStateMutationTransaction({
+    statePath,
+    projectDir,
+    workstream,
+    transform: (content) => {
+      const existingFm = extractFrontmatter(content);
+      existingStateVersion = existingFm.gsd_state_version || '1.0';
+      const body = stripFrontmatter(content);
 
-    const existingFm = extractFrontmatter(content);
-    const body = stripFrontmatter(content);
-
-    // Reset Current Position section body so body-derived extraction stays
-    // consistent with the new frontmatter.
-    const positionPattern = /(##\s*Current Position\s*\n)([\s\S]*?)(?=\n##|$)/i;
-    const resetPositionBody =
-      `\nPhase: Not started (defining requirements)\n` +
-      `Plan: —\n` +
-      `Status: Defining requirements\n` +
-      `Last activity: ${today} — Milestone ${version} started\n\n`;
-    let newBody: string;
-    if (positionPattern.test(body)) {
-      newBody = body.replace(positionPattern, (_m, header: string) => `${header}${resetPositionBody}`);
-    } else {
-      // Preserve any existing body but prepend a Current Position section.
-      const preface = body.trim().length > 0 ? body : '# Project State\n';
-      newBody = `${preface.trimEnd()}\n\n## Current Position\n${resetPositionBody}`;
-    }
-
-    // Build fresh frontmatter explicitly — do NOT rely on buildStateFrontmatter
-    // here, because getMilestoneInfo reads the ON-DISK STATE.md and would
-    // return the OLD milestone until we write it first. This is the crux of
-    // bug #2630: any sync-based approach races against the very file it is
-    // about to rewrite.
-    const fm: Record<string, unknown> = {
-      gsd_state_version: '1.0',
+      // Reset Current Position section body so body-derived extraction stays
+      // consistent with the new frontmatter.
+      const positionPattern = /(##\s*Current Position\s*\n)([\s\S]*?)(?=\n##|$)/i;
+      const resetPositionBody =
+        `\nPhase: Not started (defining requirements)\n` +
+        `Plan: —\n` +
+        `Status: Defining requirements\n` +
+        `Last activity: ${today} — Milestone ${version} started\n\n`;
+      let newBody: string;
+      if (positionPattern.test(body)) {
+        newBody = body.replace(positionPattern, (_m, header: string) => `${header}${resetPositionBody}`);
+      } else {
+        // Preserve any existing body but prepend a Current Position section.
+        const preface = body.trim().length > 0 ? body : '# Project State\n';
+        newBody = `${preface.trimEnd()}\n\n## Current Position\n${resetPositionBody}`;
+      }
+      return newBody.replace(/^\n+/, '');
+    },
+    acquireStateLock,
+    releaseStateLock,
+    // Build fresh frontmatter explicitly -- do not rely on buildStateFrontmatter
+    // here, because getMilestoneInfo reads the on-disk STATE.md and would return
+    // the old milestone until we write it first. This is the crux of #2630.
+    buildStateFrontmatter: async () => ({
+      gsd_state_version: existingStateVersion,
       milestone: version,
       milestone_name: name,
       status: 'planning',
@@ -1200,28 +1171,23 @@ export const stateMilestoneSwitch: QueryHandler = async (args, projectDir, works
         completed_plans: 0,
         percent: 0,
       },
-    };
-    // Preserve frontmatter-only fields the caller may still care about
-    // (paused_at cleared deliberately — a new milestone is a fresh start).
-    if (existingFm.gsd_state_version) {
-      fm.gsd_state_version = existingFm.gsd_state_version;
-    }
+    }),
+    normalizeMd,
+    writeFile,
+    extractFrontmatter,
+    stripFrontmatter,
+    reconstructFrontmatter,
+    mutationSurface: 'full',
+  });
 
-    const yamlStr = reconstructFrontmatter(fm);
-    const assembled = `---\n${yamlStr}\n---\n\n${newBody.replace(/^\n+/, '')}`;
-    await writeFile(statePath, normalizeMd(assembled), 'utf-8');
-
-    return {
-      data: {
-        switched: true,
-        version,
-        name,
-        status: 'planning',
-      },
-    };
-  } finally {
-    await releaseStateLock(lockPath);
-  }
+  return {
+    data: {
+      switched: true,
+      version,
+      name,
+      status: 'planning',
+    },
+  };
 };
 
 // ─── parseNamedArgs (matches gsd-tools.cjs) ───────────────────────────────
@@ -1398,7 +1364,6 @@ export const stateSync: QueryHandler = async (args, projectDir, workstream) => {
     return { data: { error: 'STATE.md not found' } };
   }
 
-  const content = await readFile(statePath, 'utf-8');
   const changes: string[] = [];
   const today = new Date().toISOString().split('T')[0];
 
@@ -1417,38 +1382,50 @@ export const stateSync: QueryHandler = async (args, projectDir, workstream) => {
     return { data: { synced: true, changes: [], dry_run: verify } };
   }
 
-  let totalDiskPlans = 0;
-  let totalDiskSummaries = 0;
   let highestIncompletePhase: string | null = null;
   let highestIncompletePhaseplanCount = 0;
 
   for (const dir of entries) {
     const dirPath = join(phasesDir, dir);
-    const files = readdirSync(dirPath);
-    const plans = files.filter(f => /-PLAN\.md$/i.test(f)).length;
-    const summaries = files.filter(f => /-SUMMARY\.md$/i.test(f)).length;
-    totalDiskPlans += plans;
-    totalDiskSummaries += summaries;
+    const { planCount: plans, summaryCount: summaries } = await scanPhasePlans(dirPath);
 
     const phaseMatch = dir.match(/^(\d+[A-Z]?(?:\.\d+)*)/i);
-    if (phaseMatch && plans > 0 && summaries < plans) {
-      highestIncompletePhase = dir;
-      highestIncompletePhaseplanCount = plans;
+    if (phaseMatch && plans > 0) {
+      if (summaries < plans) {
+        highestIncompletePhase = dir;
+        highestIncompletePhaseplanCount = plans;
+      } else if (!highestIncompletePhase) {
+        highestIncompletePhase = dir;
+        highestIncompletePhaseplanCount = plans;
+      }
     }
   }
 
-  const runModifier = (modified: string): string => {
+  const runModifier = async (modified: string): Promise<string> => {
     let m = modified;
+    const currentPlansField = stateExtractField(m, 'Total Plans in Phase');
     if (highestIncompletePhase) {
-      const currentPlansField = stateExtractField(m, 'Total Plans in Phase');
       if (currentPlansField && parseInt(currentPlansField, 10) !== highestIncompletePhaseplanCount) {
         changes.push(`Total Plans in Phase: ${currentPlansField} -> ${highestIncompletePhaseplanCount}`);
         const result = stateReplaceField(m, 'Total Plans in Phase', String(highestIncompletePhaseplanCount));
         if (result) m = result;
       }
+    } else if (currentPlansField && parseInt(currentPlansField, 10) !== 0) {
+      changes.push(`Total Plans in Phase: ${currentPlansField} -> 0`);
+      const result = stateReplaceField(m, 'Total Plans in Phase', '0');
+      if (result) m = result;
     }
 
-    const percent = totalDiskPlans > 0 ? Math.min(100, Math.round((totalDiskSummaries / totalDiskPlans) * 100)) : 0;
+    const oldActivity = stateExtractField(m, 'Last Activity');
+    const activityResult = stateReplaceField(m, 'Last Activity', today);
+    if (activityResult) m = activityResult;
+
+    const projectedFm = await buildStateFrontmatter(m, projectDir, workstream);
+    const projectedProgress = projectedFm.progress && typeof projectedFm.progress === 'object'
+      ? projectedFm.progress as Record<string, unknown>
+      : {};
+    const percent = Number.isFinite(Number(projectedProgress.percent)) ? Number(projectedProgress.percent) : 0;
+
     const currentProgress = stateExtractField(m, 'Progress');
     if (currentProgress) {
       const currentPercent = parseInt(currentProgress.replace(/[^\d]/g, ''), 10);
@@ -1463,20 +1440,14 @@ export const stateSync: QueryHandler = async (args, projectDir, workstream) => {
       }
     }
 
-    const oldActivity = stateExtractField(m, 'Last Activity');
-    const r = stateReplaceField(m, 'Last Activity', today);
-    if (r) {
-      if (oldActivity !== today) {
-        changes.push(`Last Activity: ${oldActivity} -> ${today}`);
-      }
-      m = r;
+    if (activityResult && oldActivity !== today) {
+      changes.push(`Last Activity: ${oldActivity} -> ${today}`);
     }
     return m;
   };
 
   if (verify) {
-    const body = stripFrontmatter(content);
-    runModifier(body);
+    await readModifyWriteStateMd(projectDir, (body) => runModifier(body), workstream, { dryRun: true });
     return { data: { synced: false, changes, dry_run: true } };
   }
 

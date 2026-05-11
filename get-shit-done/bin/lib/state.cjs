@@ -8,6 +8,7 @@ const { escapeRegex, loadConfig, getMilestoneInfo, getMilestonePhaseFilter, norm
 const { planningDir, planningPaths } = require('./planning-workspace.cjs');
 const { extractFrontmatter, reconstructFrontmatter } = require('./frontmatter.cjs');
 const scanPhasePlans = require('./plan-scan.cjs');
+const { runStateMutationTransaction } = require('./state-transaction.cjs');
 const {
   computeProgressPercent,
   normalizeProgressNumbers,
@@ -895,24 +896,6 @@ function stripFrontmatter(content) {
   return result;
 }
 
-function syncStateFrontmatter(content, cwd) {
-  // Read existing frontmatter BEFORE stripping — it may contain values
-  // that the body no longer has (e.g., Status field removed by an agent).
-  const existingFm = extractFrontmatter(content);
-  const body = stripFrontmatter(content);
-  const derivedFm = buildStateFrontmatter(body, cwd);
-
-  // Preserve existing frontmatter status when body-derived status is 'unknown'.
-  // This prevents a missing Status: field in the body from overwriting a
-  // previously valid status (e.g., 'executing' → 'unknown').
-  if (derivedFm.status === 'unknown' && existingFm.status && existingFm.status !== 'unknown') {
-    derivedFm.status = existingFm.status;
-  }
-
-  const yamlStr = reconstructFrontmatter(derivedFm);
-  return `---\n${yamlStr}\n---\n\n${body}`;
-}
-
 /**
  * Acquire a lockfile for STATE.md operations.
  * Returns the lock path for later release.
@@ -971,13 +954,22 @@ function writeStateMd(statePath, content, cwd) {
   // may create new PLAN/SUMMARY files that buildStateFrontmatter must see.
   // Safe for any calling pattern, not just short-lived CLI processes (#1967).
   if (cwd) _diskScanCache.delete(cwd);
-  const synced = syncStateFrontmatter(content, cwd);
-  const lockPath = acquireStateLock(statePath);
-  try {
-    atomicWriteFileSync(statePath, normalizeMd(synced), 'utf-8');
-  } finally {
-    releaseStateLock(lockPath);
-  }
+  return runStateMutationTransaction({
+    statePath,
+    cwd,
+    transform: () => content,
+    acquireStateLock,
+    releaseStateLock,
+    buildStateFrontmatter,
+    normalizeMd,
+    atomicWriteFileSync,
+    extractFrontmatter,
+    stripFrontmatter,
+    reconstructFrontmatter,
+    fs,
+    preserveExistingProgress: true,
+    mutationSurface: 'full',
+  });
 }
 
 /**
@@ -994,38 +986,31 @@ function writeStateMd(statePath, content, cwd) {
  *   the transform. Pass { resync: false } for body-only updates (e.g. state.update
  *   on a single field) that must not trample manually-curated cross-milestone
  *   progress.* counters in the frontmatter (#3242 Bug A).
- *   When resync is false, syncStateFrontmatter still runs to maintain/create the
- *   frontmatter block, but any existing progress.* sub-keys are preserved from
- *   the pre-transform file rather than being rebuilt from disk.
+ *   When resync is false, the transaction still rebuilds frontmatter but
+ *   preserves existing progress.* sub-keys from the pre-transform file.
+ *   This CJS helper intentionally uses mutationSurface: 'full', so transforms
+ *   see YAML frontmatter and body. Helpers like stateReplaceField can match
+ *   frontmatter keys when names overlap; strip frontmatter or target body-only
+ *   fields before reusing transforms from the SDK body-surface helper.
  */
 function readModifyWriteStateMd(statePath, transformFn, cwd, options) {
-  const resync = !options || options.resync !== false;
-  const lockPath = acquireStateLock(statePath);
-  try {
-    const content = fs.existsSync(statePath) ? fs.readFileSync(statePath, 'utf-8') : '';
-    // Snapshot the existing progress block BEFORE the transform so we can
-    // restore it when resync is false.
-    const preFm = resync ? null : extractFrontmatter(content);
-    const modified = transformFn(content);
-    let synced = syncStateFrontmatter(modified, cwd);
-
-    if (!resync && preFm && preFm.progress) {
-      // Re-apply the curated progress block that syncStateFrontmatter just
-      // overwrote with disk-derived values.  Only restore keys that were present
-      // in the snapshot — this preserves any new non-progress frontmatter fields
-      // (e.g., status, current_phase) that syncStateFrontmatter legitimately
-      // derived from the updated body.
-      const postFm = extractFrontmatter(synced);
-      postFm.progress = preFm.progress;
-      const yamlStr = reconstructFrontmatter(postFm);
-      const body = stripFrontmatter(synced);
-      synced = `---\n${yamlStr}\n---\n\n${body}`;
-    }
-
-    atomicWriteFileSync(statePath, normalizeMd(synced), 'utf-8');
-  } finally {
-    releaseStateLock(lockPath);
-  }
+  return runStateMutationTransaction({
+    statePath,
+    cwd,
+    transform: transformFn,
+    acquireStateLock,
+    releaseStateLock,
+    buildStateFrontmatter,
+    normalizeMd,
+    atomicWriteFileSync,
+    extractFrontmatter,
+    stripFrontmatter,
+    reconstructFrontmatter,
+    fs,
+    resync: !options || options.resync !== false,
+    preserveExistingProgress: false,
+    mutationSurface: 'full',
+  });
 }
 
 function cmdStateJson(cwd, raw) {
@@ -1051,7 +1036,7 @@ function cmdStateJson(cwd, raw) {
   if (existingFm && existingFm.paused_at && !built.paused_at) {
     built.paused_at = existingFm.paused_at;
   }
-  // Preserve existing status when body-derived status is 'unknown' (same logic as syncStateFrontmatter).
+  // Preserve existing status when body-derived status is 'unknown' (same logic as transaction writes).
   if (built.status === 'unknown' && existingFm && existingFm.status && existingFm.status !== 'unknown') {
     built.status = existingFm.status;
   }
@@ -1344,29 +1329,35 @@ function cmdStateMilestoneSwitch(cwd, version, name, raw) {
   const resolvedName = (name && String(name).trim()) || 'milestone';
   const statePath = planningPaths(cwd).state;
   const today = new Date().toISOString().split('T')[0];
+  let existingStateVersion = '1.0';
 
-  const lockPath = acquireStateLock(statePath);
-  try {
-    const content = fs.existsSync(statePath) ? fs.readFileSync(statePath, 'utf-8') : '';
-    const existingFm = extractFrontmatter(content);
-    const body = stripFrontmatter(content);
+  runStateMutationTransaction({
+    statePath,
+    cwd,
+    transform: (content) => {
+      const existingFm = extractFrontmatter(content);
+      existingStateVersion = existingFm.gsd_state_version || '1.0';
+      const body = stripFrontmatter(content);
 
-    const positionPattern = /(##\s*Current Position\s*\n)([\s\S]*?)(?=\n##|$)/i;
-    const resetPositionBody =
-      `\nPhase: Not started (defining requirements)\n` +
-      `Plan: —\n` +
-      `Status: Defining requirements\n` +
-      `Last activity: ${today} — Milestone ${version} started\n\n`;
-    let newBody;
-    if (positionPattern.test(body)) {
-      newBody = body.replace(positionPattern, (_m, header) => `${header}${resetPositionBody}`);
-    } else {
-      const preface = body.trim().length > 0 ? body : '# Project State\n';
-      newBody = `${preface.trimEnd()}\n\n## Current Position\n${resetPositionBody}`;
-    }
-
-    const fm = {
-      gsd_state_version: existingFm.gsd_state_version || '1.0',
+      const positionPattern = /(##\s*Current Position\s*\n)([\s\S]*?)(?=\n##|$)/i;
+      const resetPositionBody =
+        `\nPhase: Not started (defining requirements)\n` +
+        `Plan: —\n` +
+        `Status: Defining requirements\n` +
+        `Last activity: ${today} — Milestone ${version} started\n\n`;
+      let newBody;
+      if (positionPattern.test(body)) {
+        newBody = body.replace(positionPattern, (_m, header) => `${header}${resetPositionBody}`);
+      } else {
+        const preface = body.trim().length > 0 ? body : '# Project State\n';
+        newBody = `${preface.trimEnd()}\n\n## Current Position\n${resetPositionBody}`;
+      }
+      return newBody.replace(/^\n+/, '');
+    },
+    acquireStateLock,
+    releaseStateLock,
+    buildStateFrontmatter: () => ({
+      gsd_state_version: existingStateVersion,
       milestone: version,
       milestone_name: resolvedName,
       status: 'planning',
@@ -1379,19 +1370,20 @@ function cmdStateMilestoneSwitch(cwd, version, name, raw) {
         completed_plans: 0,
         percent: 0,
       },
-    };
-
-    const yamlStr = reconstructFrontmatter(fm);
-    const assembled = `---\n${yamlStr}\n---\n\n${newBody.replace(/^\n+/, '')}`;
-    atomicWriteFileSync(statePath, normalizeMd(assembled), 'utf-8');
-    output(
-      { switched: true, version, name: resolvedName, status: 'planning' },
-      raw,
-      'true',
-    );
-  } finally {
-    releaseStateLock(lockPath);
-  }
+    }),
+    normalizeMd,
+    atomicWriteFileSync,
+    extractFrontmatter,
+    stripFrontmatter,
+    reconstructFrontmatter,
+    fs,
+    mutationSurface: 'full',
+  });
+  output(
+    { switched: true, version, name: resolvedName, status: 'planning' },
+    raw,
+    'true',
+  );
 }
 
 /**
@@ -1473,9 +1465,7 @@ function cmdStateSync(cwd, options, raw) {
   }
 
   const verify = options && options.verify;
-  const content = fs.readFileSync(statePath, 'utf-8');
   const changes = [];
-  let modified = content;
   const today = new Date().toISOString().split('T')[0];
 
   const phasesDir = planningPaths(cwd).phases;
@@ -1496,20 +1486,12 @@ function cmdStateSync(cwd, options, raw) {
     return;
   }
 
-  let totalDiskPlans = 0;
-  let totalDiskSummaries = 0;
-  let diskCompletedPhases = 0;
   let highestIncompletePhase = null;
-  let highestIncompletePhaseNum = null;
   let highestIncompletePhaseplanCount = 0;
-  let highestIncompletePhaseSummaryCount = 0;
 
   for (const dir of entries) {
     const dirPath = path.join(phasesDir, dir);
-    const { planCount: plans, summaryCount: summaries, completed } = scanPhasePlans(dirPath);
-    totalDiskPlans += plans;
-    totalDiskSummaries += summaries;
-    if (completed) diskCompletedPhases++;
+    const { planCount: plans, summaryCount: summaries } = scanPhasePlans(dirPath);
 
     // Track the highest phase with incomplete plans (or any plans)
     const phaseMatch = dir.match(/^(\d+[A-Z]?(?:\.\d+)*)/i);
@@ -1517,79 +1499,80 @@ function cmdStateSync(cwd, options, raw) {
       if (summaries < plans) {
         // Incomplete phase — this is likely the current one
         highestIncompletePhase = dir;
-        highestIncompletePhaseNum = phaseMatch[1];
         highestIncompletePhaseplanCount = plans;
-        highestIncompletePhaseSummaryCount = summaries;
       } else if (!highestIncompletePhase) {
         // All complete, track as potential current
         highestIncompletePhase = dir;
-        highestIncompletePhaseNum = phaseMatch[1];
         highestIncompletePhaseplanCount = plans;
-        highestIncompletePhaseSummaryCount = summaries;
       }
     }
   }
 
-  // Determine total phases from ROADMAP (may be larger than realized disk dirs).
-  // Mirrors the logic in buildStateFrontmatter so both report consistent percents (#3242 Bug B).
-  let syncTotalPhases = null;
-  try {
-    const isDirInMilestone = getMilestonePhaseFilter(cwd);
-    if (isDirInMilestone.phaseCount > 0) {
-      syncTotalPhases = Math.max(entries.length, isDirInMilestone.phaseCount);
-    } else {
-      syncTotalPhases = entries.length;
-    }
-  } catch { /* intentionally empty */ }
-
-  // Sync Total Plans in Phase
-  if (highestIncompletePhase) {
+  const finalTransform = (input) => {
+    let modified = input;
     const currentPlansField = stateExtractField(modified, 'Total Plans in Phase');
-    if (currentPlansField && parseInt(currentPlansField, 10) !== highestIncompletePhaseplanCount) {
-      changes.push(`Total Plans in Phase: ${currentPlansField} -> ${highestIncompletePhaseplanCount}`);
-      const result = stateReplaceField(modified, 'Total Plans in Phase', String(highestIncompletePhaseplanCount));
+    if (highestIncompletePhase) {
+      if (currentPlansField && parseInt(currentPlansField, 10) !== highestIncompletePhaseplanCount) {
+        changes.push(`Total Plans in Phase: ${currentPlansField} -> ${highestIncompletePhaseplanCount}`);
+        const result = stateReplaceField(modified, 'Total Plans in Phase', String(highestIncompletePhaseplanCount));
+        if (result) modified = result;
+      }
+    } else if (currentPlansField && parseInt(currentPlansField, 10) !== 0) {
+      changes.push(`Total Plans in Phase: ${currentPlansField} -> 0`);
+      const result = stateReplaceField(modified, 'Total Plans in Phase', '0');
       if (result) modified = result;
     }
-  }
 
-  // Sync Progress — use shared helper so formula stays in one place (#3242 Bug B).
-  // computeProgressPercent applies min(plan_fraction, phase_fraction) so unrealised
-  // ROADMAP phases cap the reported percent rather than allowing a false 100%.
-  const percent = (() => {
-    const p = computeProgressPercent(totalDiskSummaries, totalDiskPlans, diskCompletedPhases, syncTotalPhases);
-    return p !== null ? p : 0;
-  })();
-  const currentProgress = stateExtractField(modified, 'Progress');
-  if (currentProgress) {
-    const currentPercent = parseInt(currentProgress.replace(/[^\d]/g, ''), 10);
-    if (currentPercent !== percent) {
-      const barWidth = 10;
-      const filled = Math.round(percent / 100 * barWidth);
-      const bar = '\u2588'.repeat(filled) + '\u2591'.repeat(barWidth - filled);
-      const progressStr = `[${bar}] ${percent}%`;
-      changes.push(`Progress: ${currentProgress} -> ${progressStr}`);
-      const result = stateReplaceField(modified, 'Progress', progressStr);
-      if (result) modified = result;
-    }
-  }
-
-  // Sync Last Activity
-  const result = stateReplaceField(modified, 'Last Activity', today);
-  if (result) {
     const oldActivity = stateExtractField(modified, 'Last Activity');
-    if (oldActivity !== today) {
+    const activityResult = stateReplaceField(modified, 'Last Activity', today);
+    if (activityResult) modified = activityResult;
+
+    _diskScanCache.delete(cwd);
+    const projectedFm = buildStateFrontmatter(stripFrontmatter(modified), cwd);
+    const projectedProgress = projectedFm.progress && typeof projectedFm.progress === 'object' ? projectedFm.progress : {};
+    const percent = Number.isFinite(Number(projectedProgress.percent)) ? Number(projectedProgress.percent) : 0;
+
+    const currentProgress = stateExtractField(modified, 'Progress');
+    if (currentProgress) {
+      const currentPercent = parseInt(currentProgress.replace(/[^\d]/g, ''), 10);
+      if (currentPercent !== percent) {
+        const barWidth = 10;
+        const filled = Math.round(percent / 100 * barWidth);
+        const bar = '\u2588'.repeat(filled) + '\u2591'.repeat(barWidth - filled);
+        const progressStr = `[${bar}] ${percent}%`;
+        changes.push(`Progress: ${currentProgress} -> ${progressStr}`);
+        const result = stateReplaceField(modified, 'Progress', progressStr);
+        if (result) modified = result;
+      }
+    }
+
+    if (activityResult && oldActivity !== today) {
       changes.push(`Last Activity: ${oldActivity} -> ${today}`);
     }
-    modified = result;
-  }
+
+    return modified;
+  };
+
+  runStateMutationTransaction({
+    statePath,
+    cwd,
+    transform: finalTransform,
+    acquireStateLock,
+    releaseStateLock,
+    buildStateFrontmatter,
+    normalizeMd,
+    atomicWriteFileSync,
+    extractFrontmatter,
+    stripFrontmatter,
+    reconstructFrontmatter,
+    fs,
+    dryRun: !!verify,
+    mutationSurface: 'full',
+  });
 
   if (verify) {
     output({ synced: false, changes, dry_run: true }, raw);
     return;
-  }
-
-  if (changes.length > 0 || modified !== content) {
-    writeStateMd(statePath, modified, cwd);
   }
 
   output({ synced: true, changes, dry_run: false }, raw);
