@@ -296,6 +296,8 @@
       "roadmap-command-router.cjs",
       "roadmap.cjs",
       "runtime-homes.cjs",
+      "runtime-install-executor.cjs",
+      "runtime-install-policy.cjs",
       "schema-detect.cjs",
       "secrets.cjs",
       "security.cjs",

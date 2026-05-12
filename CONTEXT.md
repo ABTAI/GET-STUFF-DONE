@@ -64,6 +64,9 @@ Module owning SDK-to-`get-shit-done-cc` compatibility policy: legacy asset disco
 ### Runtime-Global Skills Policy Module
 Module owning runtime-aware global skills directory policy for SDK query surfaces. Resolves runtime-global skills bases/skill paths from runtime + env precedence, renders display paths for warnings/manifests, and reports unsupported runtimes with no skills directory.
 
+### Runtime Install Policy Module
+Module owning runtime install plan projection for supported runtimes. Resolves runtime registry facts, local/global target directories, skills/agents/hooks/settings capabilities, config mutation intents, install-mode staging, and first-run/display metadata into a pure install plan. Runtime-specific installers remain Adapters that execute the plan and render/mutate concrete file formats.
+
 ### Installer Migration Authoring Guard Module
 Module owning validation for Installer Migration Module records and planned actions. It enforces migration metadata, explicit install scopes, ownership evidence for destructive/config actions, and runtime contract citations for runtime config rewrites before a migration can enter planning or apply.
 

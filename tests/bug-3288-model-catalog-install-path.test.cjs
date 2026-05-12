@@ -34,6 +34,10 @@ const os = require('node:os');
 const REPO_ROOT = path.join(__dirname, '..');
 const MODEL_CATALOG_CJS = path.join(REPO_ROOT, 'get-shit-done', 'bin', 'lib', 'model-catalog.cjs');
 const MODEL_CATALOG_JSON = path.join(REPO_ROOT, 'sdk', 'shared', 'model-catalog.json');
+const SHARED_RUNTIME_INSTALL_POLICY = JSON.parse(fs.readFileSync(
+  path.join(REPO_ROOT, 'sdk', 'shared', 'runtime-install-policy.json'),
+  'utf8'
+));
 
 const { install } = require('../bin/install.js');
 
@@ -173,7 +177,7 @@ module.exports = { catalog };
   });
 
   // ── test C ──────────────────────────────────────────────────────────────────
-  test('post-install: install() copies model-catalog.json to co-located path', () => {
+  test('post-install: install() copies shared catalogs to co-located path', () => {
     // Run the real installer against a tmp target dir, then assert the co-located
     // json is present and parseable.
     const claudeDir = path.join(tmpRoot, '.claude');
@@ -241,5 +245,50 @@ module.exports = { catalog };
 
     assert.ok(installedMod.catalog, 'installed module must export catalog');
     assert.ok(installedMod.VALID_PROFILES.length > 0, 'installed module must have valid profiles');
+
+    const colocatedRuntimePolicyJson = path.join(
+      claudeDir,
+      'get-shit-done',
+      'bin',
+      'shared',
+      'runtime-install-policy.json',
+    );
+    assert.ok(
+      fs.existsSync(colocatedRuntimePolicyJson),
+      `runtime-install-policy.json must be present at co-located path post-install: ${colocatedRuntimePolicyJson}`,
+    );
+    let parsedRuntimePolicy;
+    assert.doesNotThrow(() => {
+      parsedRuntimePolicy = JSON.parse(fs.readFileSync(colocatedRuntimePolicyJson, 'utf8'));
+    }, 'runtime-install-policy.json must be valid JSON');
+    assert.ok(
+      parsedRuntimePolicy && typeof parsedRuntimePolicy === 'object',
+      'runtime install policy must be an object',
+    );
+    assert.ok(
+      parsedRuntimePolicy.runtimes && typeof parsedRuntimePolicy.runtimes === 'object',
+      'runtime install policy must include runtimes object',
+    );
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(parsedRuntimePolicy.runtimes, 'claude'),
+      'runtime install policy must include claude',
+    );
+
+    const installedRuntimePolicyCjs = path.join(
+      claudeDir,
+      'get-shit-done',
+      'bin',
+      'lib',
+      'runtime-install-policy.cjs',
+    );
+    assert.ok(fs.existsSync(installedRuntimePolicyCjs), `runtime-install-policy.cjs must be installed at: ${installedRuntimePolicyCjs}`);
+
+    delete require.cache[installedRuntimePolicyCjs];
+    let installedRuntimePolicy;
+    assert.doesNotThrow(() => {
+      installedRuntimePolicy = require(installedRuntimePolicyCjs);
+    }, 'installed runtime-install-policy.cjs must not throw MODULE_NOT_FOUND after install');
+
+    assert.equal(installedRuntimePolicy.getDirName('claude'), SHARED_RUNTIME_INSTALL_POLICY.runtimes.claude.localDir);
   });
 });
